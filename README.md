@@ -14,7 +14,7 @@
 
 </div>
 
-> **⚡ 一键下载**：[AudioSwitch-1.6.4-win10.zip](https://github.com/IzuhaRui/AudioSwitch/releases/latest/download/AudioSwitch-1.6.4-win10.zip)　解压后双击 `AudioSwitch.exe` 即可使用。
+> **⚡ 一键下载**：[AudioSwitch-1.6.5-win10.zip](https://github.com/IzuhaRui/AudioSwitch/releases/latest/download/AudioSwitch-1.6.5-win10.zip)　解压后双击 `AudioSwitch.exe` 即可使用。
 
 ## 它能帮你做什么
 
@@ -31,7 +31,7 @@ Windows 自带的音量面板只能调**当前**设备，换个音响要层层�
 
 ## 30 秒上手
 
-1. **下载**：点上面的下载按钮，得到 `AudioSwitch-1.6.4-win10.zip`，解压到固定文件夹（例如 `D:\Tools\AudioSwitch`）。
+1. **下载**：点上面的下载按钮，得到 `AudioSwitch-1.6.5-win10.zip`，解压到固定文件夹（例如 `D:\Tools\AudioSwitch`）。
 2. **运行**：双击 `AudioSwitch.exe`。若提示「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」。
 3. **找图标**：任务栏右下角会出现一个喇叭图标；没看到就点 **^** 展开隐藏图标，把它拖到任务栏上固定。
 
@@ -88,7 +88,7 @@ HRESULT、耗时和回读结果，可用同一个 `switch=` 编号串起一次�
 <details>
 <summary><b>最近几个版本</b>（点击展开）</summary>
 
-- **v1.6.5（待发布）** — 默认设备切换移到独立工作线程，每次切换逐角色记录 HRESULT、耗时与回读；
+- **v1.6.5** — 默认设备切换移到独立工作线程，每次切换逐角色记录 HRESULT、耗时与回读；
   部分失败会明确提示，驱动迟迟不返回时面板仍可响应。电平采样从 45 ms 调整为 100 ms，静音端点自动
   降到 400 ms，失败端点按 1–30 秒指数退避；应用页失败的会话电平不再每帧重试。托盘新增「切换范围」，
   可选择不改当前通信设备；设备状态变化时只清理对应缓存，通知风暴改为固定上限合并刷新。
