@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using AudioSwitch.Audio;
 using AudioSwitch.Platform;
 
@@ -83,19 +84,29 @@ namespace AudioSwitch.UI
             return changed;
         }
 
-        public void Select(DeviceItemViewModel item)
+        public Task<DeviceSwitchResult> SelectAsync(DeviceItemViewModel item)
+        {
+            return SelectAsync(item, AudioRoleSelection.All);
+        }
+
+        public Task<DeviceSwitchResult> SelectAsync(DeviceItemViewModel item, AudioRoleSelection roles)
         {
             if (item == null)
             {
-                return;
+                return Task.FromResult<DeviceSwitchResult>(null);
             }
 
-            if (item.IsDefault)
+            if (!DeviceSwitchRolePolicy.IsValid(roles))
             {
-                return;
+                throw new ArgumentException("不支持的设备角色范围。", "roles");
             }
 
-            _audio.SetDefaultDevice(item.Endpoint.Id);
+            if (item.Endpoint.IsDefaultFor(roles))
+            {
+                return Task.FromResult<DeviceSwitchResult>(null);
+            }
+
+            return _audio.SetDefaultDeviceAsync(item.Endpoint.Id, item.Endpoint.Flow, item.Name, roles);
         }
 
         public bool TryGetVolumeState(DeviceItemViewModel item, out AudioVolumeState state)

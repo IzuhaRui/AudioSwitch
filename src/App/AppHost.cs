@@ -109,6 +109,8 @@ namespace AudioSwitch.Host
             {
                 window.VolumeDragStarted += _presenter.BeginVolumeDrag;
                 window.VolumeDragCompleted += _presenter.CompleteVolumeDrag;
+                window.DeviceSwitchStarted += _presenter.BeginAudioSwitch;
+                window.DeviceSwitchCompleted += _presenter.EndAudioSwitch;
             }
 
             return window;

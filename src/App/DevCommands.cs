@@ -231,10 +231,20 @@ namespace AudioSwitch.Host
                 {
                     try
                     {
-                        audio.SetDefaultDevice(playbackDefault);
+                        DeviceSwitchResult switchResult = audio.SetDefaultDeviceAsync(playbackDefault,
+                            AudioDataFlow.Playback, "(当前默认播放设备)", AudioRoleSelection.All)
+                            .GetAwaiter().GetResult();
                         string after = audio.GetDefaultEndpointId(AudioDataFlow.Playback);
                         bool unchanged = string.Equals(after, playbackDefault, StringComparison.OrdinalIgnoreCase);
-                        report.AppendLine("  SetDefaultEndpoint 调用成功；回读默认: " + (after ?? "(无)"));
+                        report.AppendLine("  切换事务结果: " + switchResult.Outcome
+                            + "；回读默认: " + (after ?? "(无)"));
+                        foreach (RoleSwitchResult role in switchResult.Roles)
+                        {
+                            report.AppendLine("    " + role.Role + ": HRESULT=0x"
+                                + unchecked((uint)role.HResult).ToString("X8")
+                                + "，耗时=" + role.WriteElapsedMilliseconds.ToString("0.000") + " ms"
+                                + "，回读一致=" + (role.Verified ? "是" : "否"));
+                        }
                         report.AppendLine("  结果: " + (unchanged ? "通过（默认设备未发生变化）" : "警告（默认设备发生变化）"));
                     }
                     catch (Exception ex)

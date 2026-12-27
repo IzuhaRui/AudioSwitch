@@ -219,7 +219,8 @@ namespace AudioSwitch.Audio
                 try
                 {
                     float value;
-                    if (entry.Meter.GetPeakValue(out value) >= 0)
+                    int hr = entry.Meter.GetPeakValue(out value);
+                    if (hr >= 0)
                     {
                         if (!float.IsNaN(value) && !float.IsInfinity(value) && value > max)
                         {
@@ -228,9 +229,16 @@ namespace AudioSwitch.Audio
 
                         any = true;
                     }
+                    else
+                    {
+                        // Do not call a failed session meter at 10 Hz until the next
+                        // session enumeration replaces this cache generation.
+                        entry.Meter = null;
+                    }
                 }
                 catch (Exception ex)
                 {
+                    entry.Meter = null;
                     _logger.Error("读取应用电平失败: " + group.DisplayName, ex);
                 }
             }

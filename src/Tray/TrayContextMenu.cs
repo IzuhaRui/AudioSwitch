@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Drawing;
 using System.Windows.Forms;
+using AudioSwitch.Audio;
 using AudioSwitch.Platform;
 
 namespace AudioSwitch.Tray
@@ -12,6 +13,8 @@ namespace AudioSwitch.Tray
         private readonly ToolStripMenuItem _startupItem;
         private readonly ToolStripMenuItem _soundItem;
         private readonly ToolStripMenuItem _restoreHiddenItem;
+        private readonly ToolStripMenuItem _switchAllRolesItem;
+        private readonly ToolStripMenuItem _switchWithoutCommunicationsItem;
         private readonly IDeviceVisibilityService _visibility;
         private readonly Action<string> _showInfo;
         private readonly IStartupRegistration _startup;
@@ -56,6 +59,14 @@ namespace AudioSwitch.Tray
             _restoreHiddenItem = new ToolStripMenuItem("取消所有隐藏");
             _restoreHiddenItem.Click += OnRestoreHiddenItemClick;
 
+            ToolStripMenuItem roleScopeItem = new ToolStripMenuItem("切换范围");
+            _switchAllRolesItem = new ToolStripMenuItem("声音、媒体和通信（默认）");
+            _switchAllRolesItem.Click += OnRoleScopeItemClick;
+            _switchWithoutCommunicationsItem = new ToolStripMenuItem("不改通信设备（仅声音和媒体）");
+            _switchWithoutCommunicationsItem.Click += OnRoleScopeItemClick;
+            roleScopeItem.DropDownItems.Add(_switchAllRolesItem);
+            roleScopeItem.DropDownItems.Add(_switchWithoutCommunicationsItem);
+
             ToolStripMenuItem exitItem = new ToolStripMenuItem("退出");
             exitItem.Click += delegate { exit(); };
 
@@ -67,6 +78,7 @@ namespace AudioSwitch.Tray
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(_startupItem);
             menu.Items.Add(_soundItem);
+            menu.Items.Add(roleScopeItem);
             menu.Items.Add(_restoreHiddenItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(exitItem);
@@ -104,6 +116,7 @@ namespace AudioSwitch.Tray
             {
                 _startupItem.Checked = _startup.IsEnabled;
                 _soundItem.Checked = _settings.GetFlag("VolumeFeedbackSound", true);
+                UpdateRoleScopeChecks();
             }
             catch (Exception ex)
             {
@@ -166,6 +179,35 @@ namespace AudioSwitch.Tray
             {
                 _logger.Error("保存音量提示音设置失败。", ex);
             }
+        }
+
+        private void OnRoleScopeItemClick(object sender, EventArgs e)
+        {
+            try
+            {
+                AudioRoleSelection selection = ReferenceEquals(sender, _switchWithoutCommunicationsItem)
+                    ? AudioRoleSelection.WithoutCommunications
+                    : AudioRoleSelection.All;
+                _settings.SetString(DeviceSwitchRolePolicy.SettingName,
+                    DeviceSwitchRolePolicy.ToSettingValue(selection));
+                UpdateRoleScopeChecks();
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("保存设备切换范围失败。", ex);
+                Action<string> report = _reportError;
+                if (report != null)
+                {
+                    report("保存设备切换范围失败。\n\n" + ex.Message);
+                }
+            }
+        }
+
+        private void UpdateRoleScopeChecks()
+        {
+            AudioRoleSelection selection = DeviceSwitchRolePolicy.Read(_settings);
+            _switchAllRolesItem.Checked = selection == AudioRoleSelection.All;
+            _switchWithoutCommunicationsItem.Checked = selection == AudioRoleSelection.WithoutCommunications;
         }
 
         public void Dispose()

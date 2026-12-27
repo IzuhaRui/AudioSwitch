@@ -2,7 +2,9 @@
 using System.Collections.Generic;
 using System.Text;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -33,6 +35,11 @@ namespace AudioSwitch.UI
         private const int ReopenGuardMilliseconds = 250;
         private const int VolumePollMilliseconds = 600;
         private const int AppRefreshMilliseconds = 1200;
+        private const int MeterSampleMilliseconds = 100;
+        // Equivalent to the old 0.82 decay per 45 ms, but independent of timer cadence.
+        private const double MeterReleaseRatePerSecond = 4.4116;
+        private const int SwitchTimeoutMilliseconds = 3000;
+        private const int SwitchStatusDismissMilliseconds = 2600;
         private const string PageSettingName = "FlyoutPage";
 
         private readonly FlyoutViewModel _viewModel;
@@ -48,11 +55,13 @@ namespace AudioSwitch.UI
         private readonly DispatcherTimer _volumeTimer;
         private readonly DispatcherTimer _levelTimer;
         private readonly DispatcherTimer _appTimer;
+        private readonly DispatcherTimer _switchStatusTimer;
 
         private int _lastHiddenTick;
         private bool _allowClose;
         private bool _suspendAutoHide;
         private bool _showAppsPage;
+        private bool _switchInProgress;
         private string _appSignature;
         private Slider _draggingSlider;
         private bool _dragDeviceVolume;
@@ -83,7 +92,7 @@ namespace AudioSwitch.UI
 
             _levelTimer = new DispatcherTimer(DispatcherPriority.Background)
             {
-                Interval = TimeSpan.FromMilliseconds(45)
+                Interval = TimeSpan.FromMilliseconds(MeterSampleMilliseconds)
             };
             _levelTimer.Tick += OnLevelTimerTick;
 
@@ -92,6 +101,12 @@ namespace AudioSwitch.UI
                 Interval = TimeSpan.FromMilliseconds(AppRefreshMilliseconds)
             };
             _appTimer.Tick += OnAppTimerTick;
+
+            _switchStatusTimer = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromMilliseconds(SwitchStatusDismissMilliseconds)
+            };
+            _switchStatusTimer.Tick += OnSwitchStatusTimerTick;
 
             SourceInitialized += OnSourceInitialized;
             _themeProvider.ThemeChanged += OnThemeChanged;
@@ -109,6 +124,12 @@ namespace AudioSwitch.UI
         /// the value actually changed, so the owner can play one feedback sound on release.
         /// </summary>
         public event Action<string, bool> VolumeDragCompleted;
+
+        /// <summary>Raised before the first default-device write is dispatched.</summary>
+        public event Action DeviceSwitchStarted;
+
+        /// <summary>Raised after the worker finishes, fails or times out in the UI.</summary>
+        public event Action DeviceSwitchCompleted;
 
         /// <summary>Used by the developer capture/screenshot modes so the window does not hide on focus loss.</summary>
         internal bool SuspendAutoHide
@@ -165,20 +186,27 @@ namespace AudioSwitch.UI
         {
             try
             {
-                RefreshContent();
+                if (!_switchInProgress)
+                {
+                    ClearSwitchStatus();
+                    RefreshContent();
+                }
                 PositionNearTray();
                 Show();
                 Activate();
                 FocusCurrentDevice();
-                StartVolumePolling();
-                StartLevelMeter();
-                if (_showAppsPage)
+                if (!_switchInProgress)
                 {
-                    StartAppTimer();
-                }
-                else
-                {
-                    StopAppTimer();
+                    StartVolumePolling();
+                    StartLevelMeter();
+                    if (_showAppsPage)
+                    {
+                        StartAppTimer();
+                    }
+                    else
+                    {
+                        StopAppTimer();
+                    }
                 }
             }
             catch (Exception ex)
@@ -193,6 +221,12 @@ namespace AudioSwitch.UI
             StopVolumePolling();
             StopLevelMeter();
             StopAppTimer();
+            _switchStatusTimer.Stop();
+
+            if (!_switchInProgress)
+            {
+                ClearSwitchStatus();
+            }
 
             if (!IsVisible)
             {
@@ -209,6 +243,7 @@ namespace AudioSwitch.UI
             StopVolumePolling();
             StopLevelMeter();
             StopAppTimer();
+            _switchStatusTimer.Stop();
             _allowClose = true;
             Close();
         }
@@ -1158,8 +1193,10 @@ namespace AudioSwitch.UI
                     peak = 0f;
                 }
 
-                // Fast attack, slow release - like the Windows peak meters.
-                float displayed = Math.Max(peak, row.DisplayedPeak * 0.82f);
+                // Fast attack, slow release - like the Windows peak meters. Decay is a
+                // function of elapsed time so future cadence changes keep the same feel.
+                double retained = ApplyMeterRelease(ref row.DisplayedPeak, ref row.LastMeterTimestamp);
+                float displayed = Math.Max(peak, (float)retained);
                 if (displayed < 0.01f)
                 {
                     displayed = 0f;
@@ -1192,7 +1229,8 @@ namespace AudioSwitch.UI
                     peak = 0f;
                 }
 
-                float displayed = Math.Max(peak, row.DisplayedPeak * 0.82f);
+                double retained = ApplyMeterRelease(ref row.DisplayedPeak, ref row.LastMeterTimestamp);
+                float displayed = Math.Max(peak, (float)retained);
                 if (displayed < 0.01f)
                 {
                     displayed = 0f;
@@ -1203,6 +1241,16 @@ namespace AudioSwitch.UI
                 LevelMeter.SetLevel(row.VolumeSlider, Math.Round(usable * displayed, 1));
                 UpdateSliderFill(row.VolumeSlider);
             }
+        }
+
+        private static double ApplyMeterRelease(ref float displayedPeak, ref long lastTimestamp)
+        {
+            long now = Stopwatch.GetTimestamp();
+            double elapsedSeconds = lastTimestamp == 0
+                ? MeterSampleMilliseconds / 1000.0
+                : Math.Max(0.0, (now - lastTimestamp) / (double)Stopwatch.Frequency);
+            lastTimestamp = now;
+            return displayedPeak * Math.Exp(-MeterReleaseRatePerSecond * elapsedSeconds);
         }
 
         /// <summary>Draws the square-ended volume fill line from the left edge to the thumb.</summary>
@@ -1618,34 +1666,244 @@ namespace AudioSwitch.UI
 
         // ------------------------------------------------------------- user actions
 
-        private void OnDeviceClick(object sender, RoutedEventArgs e)
+        private async void OnDeviceClick(object sender, RoutedEventArgs e)
         {
             Button button = sender as Button;
             DeviceRowControls row = button != null ? button.Tag as DeviceRowControls : null;
-            if (row == null)
+            if (row == null || _switchInProgress)
             {
                 return;
             }
 
-            // Deliberately keep the flyout open: users often switch the speakers and
-            // the microphone one after another.
+            AudioRoleSelection roles = DeviceSwitchRolePolicy.Read(_settings);
+            if (row.Item.Endpoint.IsDefaultFor(roles))
+            {
+                return;
+            }
+
+            // One switch transaction is allowed at a time. The native call stays on the
+            // worker's own apartment; this method only updates the UI when it completes.
+            _switchInProgress = true;
+            bool failed = false;
+
             try
             {
-                _viewModel.Select(row.Item);
+                BeginSwitchUi(row.Item);
+                Task<DeviceSwitchResult> switchTask = _viewModel.SelectAsync(row.Item, roles);
+                if (switchTask == null)
+                {
+                    return;
+                }
+
+                Task timeout = Task.Delay(SwitchTimeoutMilliseconds);
+                Task first = await Task.WhenAny(switchTask, timeout).ConfigureAwait(true);
+                if (first != switchTask)
+                {
+                    ShowSwitchStatus("“" + row.Item.Name
+                        + "”的音频驱动尚未返回，AudioSwitch 仍在等待。期间不会发起新的切换，也不会继续轮询电平。",
+                        true);
+                }
+
+                // A native driver call cannot be cancelled. If the timeout won, keep
+                // awaiting the original task without issuing a duplicate switch.
+                DeviceSwitchResult result = await switchTask.ConfigureAwait(true);
+                if (result == null)
+                {
+                    ClearSwitchStatus();
+                }
+                else if (result.Succeeded)
+                {
+                    ShowSwitchStatus("已切换到“" + row.Item.Name + "”。", false);
+                }
+                else
+                {
+                    failed = true;
+                    string message = DescribeSwitchFailure(result);
+                    ShowSwitchStatus(message, true);
+                    Action<string> handler = SwitchFailed;
+                    if (handler != null)
+                    {
+                        handler(message);
+                    }
+                }
             }
             catch (Exception ex)
             {
                 _logger.Error("切换默认音频设备失败: " + row.Item.Name, ex);
+                failed = true;
+                string message = "无法切换到“" + row.Item.Name + "”。\n" + ex.Message;
+                ShowSwitchStatus(message, true);
                 Action<string> handler = SwitchFailed;
                 if (handler != null)
                 {
-                    handler("无法切换到“" + row.Item.Name + "”。\n" + ex.Message);
+                    handler(message);
+                }
+            }
+            finally
+            {
+                _switchInProgress = false;
+                EndSwitchUi();
+
+                if (IsVisible)
+                {
+                    RefreshContentKeepingPosition(row.Item.Id);
+                }
+
+                if (!failed && SwitchStatusBanner.Visibility == Visibility.Visible)
+                {
+                    _switchStatusTimer.Stop();
+                    _switchStatusTimer.Start();
+                }
+            }
+        }
+
+        private void BeginSwitchUi(DeviceItemViewModel item)
+        {
+            StopVolumePolling();
+            StopLevelMeter();
+            StopAppTimer();
+            _switchStatusTimer.Stop();
+            DeviceStackPanel.IsEnabled = false;
+            PageSwitchButton.IsEnabled = false;
+            ShowSwitchStatus("正在切换到“" + item.Name + "”…", false);
+
+            Action handler = DeviceSwitchStarted;
+            if (handler != null)
+            {
+                try
+                {
+                    handler();
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error("通知托盘暂停轮询失败。", ex);
+                }
+            }
+        }
+
+        private void EndSwitchUi()
+        {
+            DeviceStackPanel.IsEnabled = true;
+            PageSwitchButton.IsEnabled = true;
+
+            Action handler = DeviceSwitchCompleted;
+            if (handler != null)
+            {
+                try
+                {
+                    handler();
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error("通知托盘恢复轮询失败。", ex);
                 }
             }
 
-            RefreshContentKeepingPosition(row.Item.Id);
+            if (IsVisible)
+            {
+                StartVolumePolling();
+                StartLevelMeter();
+                if (_showAppsPage)
+                {
+                    StartAppTimer();
+                }
+            }
         }
 
+        private void ShowSwitchStatus(string message, bool keepVisible)
+        {
+            double bottom = IsVisible ? Top + ActualHeight : 0;
+            SwitchStatusText.Text = message ?? string.Empty;
+            SwitchStatusBanner.Visibility = Visibility.Visible;
+            FitHeightToContent();
+            if (IsVisible)
+            {
+                Top = Math.Max(0, bottom - Height);
+            }
+            _switchStatusTimer.Stop();
+            if (!keepVisible && !_switchInProgress)
+            {
+                _switchStatusTimer.Start();
+            }
+        }
+
+        private void ClearSwitchStatus()
+        {
+            _switchStatusTimer.Stop();
+            if (SwitchStatusBanner != null)
+            {
+                bool wasVisible = SwitchStatusBanner.Visibility == Visibility.Visible;
+                double bottom = IsVisible ? Top + ActualHeight : 0;
+                SwitchStatusBanner.Visibility = Visibility.Collapsed;
+                SwitchStatusText.Text = string.Empty;
+                if (wasVisible)
+                {
+                    FitHeightToContent();
+                    if (IsVisible)
+                    {
+                        Top = Math.Max(0, bottom - Height);
+                    }
+                }
+            }
+        }
+
+        private void OnSwitchStatusTimerTick(object sender, EventArgs e)
+        {
+            _switchStatusTimer.Stop();
+            if (!_switchInProgress)
+            {
+                ClearSwitchStatus();
+            }
+        }
+
+        private static string DescribeSwitchFailure(DeviceSwitchResult result)
+        {
+            StringBuilder details = new StringBuilder();
+            int succeeded = 0;
+            foreach (RoleSwitchResult role in result.Roles)
+            {
+                if (role.Verified)
+                {
+                    succeeded++;
+                    continue;
+                }
+
+                if (details.Length > 0)
+                {
+                    details.Append("；");
+                }
+
+                details.Append(RoleDisplayName(role.Role)).Append('：');
+                if (role.WriteAttempted && role.HResult < 0)
+                {
+                    details.Append("调用失败 0x").Append(unchecked((uint)role.HResult).ToString("X8"));
+                }
+                else if (role.WriteAttempted)
+                {
+                    details.Append("调用返回成功，但回读仍不是目标设备");
+                }
+                else
+                {
+                    details.Append("回读不是目标设备");
+                }
+            }
+
+            string prefix = succeeded > 0 ? "已部分切换至“" : "无法切换到“";
+            return prefix + result.TargetName + "”。\n" + details.ToString();
+        }
+
+        private static string RoleDisplayName(AudioRole role)
+        {
+            switch (role)
+            {
+                case AudioRole.Console:
+                    return "默认声音";
+                case AudioRole.Multimedia:
+                    return "多媒体";
+                default:
+                    return "通信";
+            }
+        }
 
 
         private void OnWindowDeactivated(object sender, EventArgs e)
@@ -1713,6 +1971,7 @@ namespace AudioSwitch.UI
             StopVolumePolling();
             StopLevelMeter();
             StopAppTimer();
+            _switchStatusTimer.Stop();
 
             try
             {
@@ -2063,6 +2322,8 @@ namespace AudioSwitch.UI
 
             public float DisplayedPeak;
 
+            public long LastMeterTimestamp;
+
             public bool Updating;
 
             public int LastPercent = -1;
@@ -2087,6 +2348,8 @@ namespace AudioSwitch.UI
             public TextBlock PercentText;
 
             public float DisplayedPeak;
+
+            public long LastMeterTimestamp;
 
             public bool Updating;
 

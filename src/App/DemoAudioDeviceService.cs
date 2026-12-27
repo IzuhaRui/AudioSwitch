@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using AudioSwitch.Audio;
 
 namespace AudioSwitch.Host
@@ -48,12 +49,30 @@ namespace AudioSwitch.Host
             return null;
         }
 
-        public void SetDefaultDevice(string deviceId)
+        public Task<DeviceSwitchResult> SetDefaultDeviceAsync(string deviceId, AudioDataFlow flow,
+            string deviceName, AudioRoleSelection roles)
         {
+            string beforeConsole = GetDefaultEndpointId(flow);
             foreach (AudioEndpoint endpoint in _endpoints)
             {
-                endpoint.IsDefaultConsole = string.Equals(endpoint.Id, deviceId, StringComparison.Ordinal);
-                endpoint.IsDefaultMultimedia = endpoint.IsDefaultConsole;
+                if (endpoint.Flow != flow)
+                {
+                    continue;
+                }
+
+                bool target = string.Equals(endpoint.Id, deviceId, StringComparison.Ordinal);
+                if ((roles & AudioRoleSelection.Console) != 0)
+                {
+                    endpoint.IsDefaultConsole = target;
+                }
+                if ((roles & AudioRoleSelection.Multimedia) != 0)
+                {
+                    endpoint.IsDefaultMultimedia = target;
+                }
+                if ((roles & AudioRoleSelection.Communications) != 0)
+                {
+                    endpoint.IsDefaultCommunications = target;
+                }
             }
 
             EventHandler handler = DevicesChanged;
@@ -61,6 +80,23 @@ namespace AudioSwitch.Host
             {
                 handler(this, EventArgs.Empty);
             }
+
+            List<RoleSwitchResult> roleResults = new List<RoleSwitchResult>();
+            if ((roles & AudioRoleSelection.Console) != 0)
+            {
+                roleResults.Add(new RoleSwitchResult(AudioRole.Console, beforeConsole, true, 0, 0.1, deviceId, true));
+            }
+            if ((roles & AudioRoleSelection.Multimedia) != 0)
+            {
+                roleResults.Add(new RoleSwitchResult(AudioRole.Multimedia, beforeConsole, true, 0, 0.1, deviceId, true));
+            }
+            if ((roles & AudioRoleSelection.Communications) != 0)
+            {
+                roleResults.Add(new RoleSwitchResult(AudioRole.Communications, beforeConsole, true, 0, 0.1, deviceId, true));
+            }
+            DeviceSwitchResult result = new DeviceSwitchResult("demo-" + Guid.NewGuid().ToString("N").Substring(0, 8),
+                deviceId, deviceName, flow, roleResults, 0.3);
+            return Task.FromResult(result);
         }
 
         public void Dispose()
@@ -78,7 +114,8 @@ namespace AudioSwitch.Host
                 Flow = AudioDataFlow.Playback,
                 FormFactor = EndpointFormFactor.Speakers,
                 IsDefaultConsole = true,
-                IsDefaultMultimedia = true
+                IsDefaultMultimedia = true,
+                IsDefaultCommunications = true
             });
             endpoints.Add(new AudioEndpoint
             {
@@ -108,7 +145,8 @@ namespace AudioSwitch.Host
                 Flow = AudioDataFlow.Recording,
                 FormFactor = EndpointFormFactor.Microphone,
                 IsDefaultConsole = true,
-                IsDefaultMultimedia = true
+                IsDefaultMultimedia = true,
+                IsDefaultCommunications = true
             });
             endpoints.Add(new AudioEndpoint
             {

@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using AudioSwitch.Audio.Interop;
 using AudioSwitch.Platform;
 
@@ -14,7 +15,7 @@ namespace AudioSwitch.Audio
     {
         private readonly ILogger _logger;
         private readonly IMMDeviceEnumerator _enumerator;
-        private readonly IPolicyConfig _policyConfig;
+        private readonly DefaultDeviceSwitchWorker _switchWorker;
         private readonly AudioNotificationClient _notificationClient;
         private bool _disposed;
 
@@ -25,13 +26,13 @@ namespace AudioSwitch.Audio
             try
             {
                 _enumerator = CoreAudioNative.CreateComObject<IMMDeviceEnumerator>(AudioIids.CLSID_MMDeviceEnumerator);
-                _policyConfig = CoreAudioNative.CreateComObject<IPolicyConfig>(AudioIids.CLSID_CPolicyConfigClient);
             }
             catch (Exception ex)
             {
                 throw new InvalidOperationException("无法初始化 Windows 音频设备接口。请确认 Windows 音频服务正在运行。", ex);
             }
 
+            _switchWorker = new DefaultDeviceSwitchWorker(_logger);
             _notificationClient = new AudioNotificationClient(OnSystemAudioChanged);
             int hr = _enumerator.RegisterEndpointNotificationCallback(_notificationClient);
             if (hr < 0)
@@ -117,7 +118,8 @@ namespace AudioSwitch.Audio
             return GetDefaultId(nativeFlow, ERole.eConsole);
         }
 
-        public void SetDefaultDevice(string deviceId)
+        public Task<DeviceSwitchResult> SetDefaultDeviceAsync(string deviceId, AudioDataFlow flow,
+            string deviceName, AudioRoleSelection roles)
         {
             ThrowIfDisposed();
 
@@ -126,14 +128,12 @@ namespace AudioSwitch.Audio
                 throw new ArgumentException("设备 ID 无效。", "deviceId");
             }
 
-            int consoleResult = _policyConfig.SetDefaultEndpoint(deviceId, ERole.eConsole);
-            _policyConfig.SetDefaultEndpoint(deviceId, ERole.eMultimedia);
-            _policyConfig.SetDefaultEndpoint(deviceId, ERole.eCommunications);
-
-            if (consoleResult < 0)
+            if (!DeviceSwitchRolePolicy.IsValid(roles))
             {
-                Marshal.ThrowExceptionForHR(consoleResult);
+                throw new ArgumentException("不支持的设备角色范围。", "roles");
             }
+
+            return _switchWorker.SwitchAsync(deviceId, deviceName, flow, roles);
         }
 
         private void OnSystemAudioChanged()
@@ -444,7 +444,7 @@ namespace AudioSwitch.Audio
                 // Ignore: the audio service may already be shutting down.
             }
 
-            CoreAudioNative.ReleaseComObject(_policyConfig);
+            _switchWorker.Dispose();
             CoreAudioNative.ReleaseComObject(_enumerator);
         }
     }

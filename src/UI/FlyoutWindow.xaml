@@ -284,6 +284,7 @@
             <Grid.RowDefinitions>
                 <RowDefinition Height="*" />
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
             <ScrollViewer x:Name="DeviceScrollViewer" Grid.Row="0"
@@ -294,7 +295,15 @@
                 <StackPanel x:Name="DeviceStackPanel" Margin="0,6,0,6" />
             </ScrollViewer>
 
-            <Border Grid.Row="1" BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="0,1,0,0">
+            <Border x:Name="SwitchStatusBanner" Grid.Row="1" Visibility="Collapsed"
+                    Background="{DynamicResource SelectedRowBackgroundBrush}"
+                    BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="0,1,0,0"
+                    Padding="14,9">
+                <TextBlock x:Name="SwitchStatusText" TextWrapping="Wrap" FontSize="12"
+                           Foreground="{DynamicResource PrimaryTextBrush}" />
+            </Border>
+
+            <Border Grid.Row="2" BorderBrush="{DynamicResource SeparatorBrush}" BorderThickness="0,1,0,0">
                 <Button x:Name="PageSwitchButton" Style="{StaticResource FooterButtonStyle}"
                         Click="OnPageSwitchClick">
                     <Grid Height="44">

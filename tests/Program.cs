@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Threading;
 using AudioSwitch.Host;
 using AudioSwitch.Audio;
@@ -47,6 +48,19 @@ namespace AudioSwitch.UnitTests
             Run("FlyoutViewModel: filtering and restore", TestViewModelFiltering);
             Run("FlyoutViewModel: hide device via view model", TestViewModelHide);
             Run("AppVolumeViewModel: session list / volume / mute", TestAppVolumeViewModel);
+            Run("DeviceSwitchResult: success / partial / failure classification",
+                TestDeviceSwitchOutcomes);
+            Run("FlyoutViewModel: async selection delegates once and skips fully-default device",
+                TestViewModelAsyncSelection);
+            Run("DeviceSwitchRolePolicy: excludes communications only when explicitly selected",
+                TestRoleScopePolicy);
+            Run("Endpoint polling: exponential retry delay is bounded", TestRetryPolicy);
+            Run("Endpoint polling: meters slow down when silent and stay fast while hot",
+                TestMeterPollingPolicy);
+            Run("AudioNotificationClient: queues endpoint availability without affecting COM callbacks",
+                TestNotificationAvailabilityCallback);
+            Run("DefaultDeviceSwitchWorker: serialized transaction, role backoff and diagnostic journal",
+                TestSwitchWorkerTransaction);
             Run("SingleInstance: message-window signalling across threads", TestSingleInstanceSignalling);
             Run("SingleInstance: early show request is buffered before subscription",
                 TestSingleInstancePendingRequest);
@@ -281,6 +295,242 @@ namespace AudioSwitch.UnitTests
             float peak;
             Assert(viewModel.TryGetPeakValue(refreshed, out peak), "应用电平应可读取");
             Assert(peak > 0.3f, "浏览器示例电平应大于 0.3");
+        }
+
+        private static void TestDeviceSwitchOutcomes()
+        {
+            RoleSwitchResult consoleOk = new RoleSwitchResult(AudioRole.Console,
+                "old", true, 0, 12.5, "headset", true);
+            RoleSwitchResult multimediaFailed = new RoleSwitchResult(AudioRole.Multimedia,
+                "old", true, unchecked((int)0x80004005), 30.0, "old", false);
+            RoleSwitchResult communicationsSkipped = new RoleSwitchResult(AudioRole.Communications,
+                "headset", false, 0, 0, "headset", true);
+
+            DeviceSwitchResult success = new DeviceSwitchResult("s1", "headset", "耳机",
+                AudioDataFlow.Playback, new[] { consoleOk, communicationsSkipped }, 20.0);
+            AssertEqual(DeviceSwitchOutcome.Succeeded, success.Outcome, "全部回读一致应为成功");
+            Assert(success.Succeeded, "成功结果应暴露 Succeeded");
+            Assert(communicationsSkipped.WriteSucceeded, "已经指向目标而跳过的角色不应算失败");
+
+            DeviceSwitchResult partial = new DeviceSwitchResult("s2", "headset", "耳机",
+                AudioDataFlow.Playback, new[] { consoleOk, multimediaFailed, communicationsSkipped }, 50.0);
+            AssertEqual(DeviceSwitchOutcome.Partial, partial.Outcome, "部分角色生效应为 Partial");
+            AssertEqual(unchecked((int)0x80004005), partial.FindRole(AudioRole.Multimedia).HResult,
+                "应保留每个角色各自的 HRESULT");
+            Assert(!multimediaFailed.WriteSucceeded, "负 HRESULT 的写入应视为失败");
+
+            RoleSwitchResult consoleFailed = new RoleSwitchResult(AudioRole.Console,
+                "old-a", true, unchecked((int)0x80070005), 1.0, "old-a", false);
+            RoleSwitchResult multimediaOld = new RoleSwitchResult(AudioRole.Multimedia,
+                "old-b", true, 0, 1.0, "old-b", false);
+            RoleSwitchResult communicationsOld = new RoleSwitchResult(AudioRole.Communications,
+                "old-c", true, 0, 1.0, "old-c", false);
+            DeviceSwitchResult failed = new DeviceSwitchResult("s3", "headset", "耳机",
+                AudioDataFlow.Playback, new[] { consoleFailed, multimediaOld, communicationsOld }, 5.0);
+            AssertEqual(DeviceSwitchOutcome.Failed, failed.Outcome, "全部回读不一致应为失败");
+        }
+
+        private static void TestViewModelAsyncSelection()
+        {
+            FakeDeviceService audio = new FakeDeviceService();
+            InMemorySettings settings = new InMemorySettings();
+            DeviceVisibilityService visibility = new DeviceVisibilityService(settings, new NullLogger());
+            FlyoutViewModel viewModel = new FlyoutViewModel(audio, new FakeVolumeService(), visibility);
+            viewModel.Refresh();
+
+            DeviceItemViewModel alreadyDefault = viewModel.Sections[0].Items[0];
+            Assert(alreadyDefault.Endpoint.IsFullyDefault, "假数据中的当前默认设备应三角色一致");
+            Assert(viewModel.SelectAsync(alreadyDefault).GetAwaiter().GetResult() == null,
+                "已经完整默认的设备不应再次写入");
+            AssertEqual(0, audio.SwitchCalls, "跳过时不应调用后台服务");
+
+            DeviceItemViewModel target = viewModel.Sections[0].Items[1];
+            DeviceSwitchResult result = viewModel.SelectAsync(target).GetAwaiter().GetResult();
+            Assert(result != null && result.Succeeded, "异步选择应返回后台服务的完整结果");
+            AssertEqual(1, audio.SwitchCalls, "一个目标只应提交一次切换");
+            AssertEqual("playback-b", audio.RequestedDeviceId, "应传递目标端点 ID");
+            AssertEqual(AudioDataFlow.Playback, audio.RequestedFlow, "应传递目标数据流");
+            AssertEqual("耳机 B", audio.RequestedDeviceName, "日志和结果应保留可读设备名");
+            AssertEqual(AudioRoleSelection.All, audio.RequestedRoles, "默认切换应覆盖三个角色");
+
+            DeviceItemViewModel recordingTarget = viewModel.Sections[1].Items[1];
+            DeviceSwitchResult scopedResult = viewModel.SelectAsync(recordingTarget,
+                AudioRoleSelection.WithoutCommunications).GetAwaiter().GetResult();
+            Assert(scopedResult != null && scopedResult.Succeeded, "限定范围切换也应返回结果");
+            AssertEqual(AudioRoleSelection.WithoutCommunications, audio.RequestedRoles,
+                "不改通信设备的选择应原样传到后台");
+            viewModel.Refresh();
+            AudioEndpoint scopedEndpoint = viewModel.Sections[1].Items[1].Endpoint;
+            Assert(scopedEndpoint.IsDefaultFor(AudioRoleSelection.WithoutCommunications),
+                "声音和媒体已指向目标时应视为所选范围已完成");
+            Assert(!scopedEndpoint.IsFullyDefault && !scopedEndpoint.IsDefaultCommunications,
+                "限定范围不应把通信角色一并改掉");
+            Assert(viewModel.SelectAsync(viewModel.Sections[1].Items[1],
+                AudioRoleSelection.WithoutCommunications).GetAwaiter().GetResult() == null,
+                "所选范围已完成时不应再次写入");
+        }
+
+        private static void TestRoleScopePolicy()
+        {
+            InMemorySettings settings = new InMemorySettings();
+            AssertEqual(AudioRoleSelection.All, DeviceSwitchRolePolicy.Read(settings),
+                "未设置时默认沿用原来的三角色行为");
+            AssertEqual(AudioRoleSelection.All, DeviceSwitchRolePolicy.Read(null),
+                "缺少设置存储时也应安全回退到全部角色");
+
+            settings.SetString(DeviceSwitchRolePolicy.SettingName,
+                DeviceSwitchRolePolicy.ToSettingValue(AudioRoleSelection.WithoutCommunications));
+            AssertEqual(AudioRoleSelection.WithoutCommunications, DeviceSwitchRolePolicy.Read(settings),
+                "应持久化不改通信设备的选择");
+
+            settings.SetString(DeviceSwitchRolePolicy.SettingName, "not-a-valid-value");
+            AssertEqual(AudioRoleSelection.All, DeviceSwitchRolePolicy.Read(settings),
+                "未知值应 fail-safe 回退到全部角色");
+            Assert(DeviceSwitchRolePolicy.IsValid(AudioRoleSelection.All), "全部角色应有效");
+            Assert(DeviceSwitchRolePolicy.IsValid(AudioRoleSelection.WithoutCommunications),
+                "不改通信设备应有效");
+            Assert(!DeviceSwitchRolePolicy.IsValid(AudioRoleSelection.Communications),
+                "不能只切通信角色");
+        }
+
+        private static void TestRetryPolicy()
+        {
+            int[] expected = { 1000, 2000, 4000, 8000, 16000, 30000, 30000 };
+            for (int i = 0; i < expected.Length; i++)
+            {
+                AssertEqual(expected[i], EndpointRetryPolicy.DelayMilliseconds(i),
+                    "第 " + (i + 1) + " 次退避时长不符");
+            }
+
+            AssertEqual(1000, EndpointRetryPolicy.DelayMilliseconds(-5), "负失败数按首次失败处理");
+        }
+
+        private static void TestMeterPollingPolicy()
+        {
+            MeterPollingPolicy policy = new MeterPollingPolicy();
+            long now = 100000000000L;
+            long oneSecond = System.Diagnostics.Stopwatch.Frequency;
+
+            AssertEqual(MeterPollingPolicy.IdleIntervalSeconds, policy.RegisterSample(0f, now),
+                "从未检测到信号的端点应按空闲频率采样");
+            AssertEqual(MeterPollingPolicy.FastIntervalSeconds, policy.RegisterSample(0.5f, now),
+                "有信号时应升到快速采样");
+            AssertEqual(MeterPollingPolicy.FastIntervalSeconds,
+                policy.RegisterSample(0f, now + oneSecond),
+                "信号消失后的保持期内仍应快速回落");
+            AssertEqual(MeterPollingPolicy.IdleIntervalSeconds,
+                policy.RegisterSample(0f, now + 2 * oneSecond),
+                "保持期结束后静音端点应降到空闲频率");
+            AssertEqual(MeterPollingPolicy.FastIntervalSeconds,
+                policy.RegisterSample(MeterPollingPolicy.SignalThreshold, now + 3 * oneSecond),
+                "达到信号阈值应立即恢复快速采样");
+        }
+
+        private static void TestNotificationAvailabilityCallback()
+        {
+            int changed = 0;
+            string availableId = null;
+            AudioNotificationClient client = new AudioNotificationClient(
+                delegate { changed++; },
+                delegate(string id) { availableId = id; });
+
+            AssertEqual(0, client.OnDeviceRemoved("endpoint-1"), "移除通知应返回 S_OK");
+            AssertEqual(1, changed, "原有设备变更回调应继续触发");
+            AssertEqual("endpoint-1", availableId, "可用性回调应收到具体端点 ID");
+
+            availableId = null;
+            AudioNotificationClient availabilityOnly = new AudioNotificationClient(null,
+                delegate(string id) { availableId = id; });
+            AssertEqual(0, availabilityOnly.OnDeviceAdded("endpoint-2"),
+                "只关心可用性时也应能注册通知");
+            AssertEqual("endpoint-2", availableId, "新增设备也应通知缓存失效");
+
+            AudioNotificationClient throwing = new AudioNotificationClient(null,
+                delegate { throw new InvalidOperationException("expected test exception"); });
+            AssertEqual(0, throwing.OnDeviceAdded("endpoint-3"),
+                "回调异常不得越过 COM 通知边界");
+        }
+
+        private static void TestSwitchWorkerTransaction()
+        {
+            int accessDenied = unchecked((int)0x80070005);
+            FakeSwitchBackend backend = new FakeSwitchBackend();
+            backend.Defaults[AudioRole.Console] = "old";
+            backend.Defaults[AudioRole.Multimedia] = "old";
+            backend.Defaults[AudioRole.Communications] = "old";
+            backend.Failures[AudioRole.Multimedia] = accessDenied;
+
+            CapturingLogger logger = new CapturingLogger();
+            DefaultDeviceSwitchWorker worker = new DefaultDeviceSwitchWorker(logger, delegate { return backend; });
+            try
+            {
+                // Queue both requests back-to-back. The worker must finish the first
+                // transaction before it starts the second, even though callers do not wait.
+                Task<DeviceSwitchResult> firstTask = worker.SwitchAsync("headset", "耳机",
+                    AudioDataFlow.Playback, AudioRoleSelection.All);
+                Task<DeviceSwitchResult> secondTask = worker.SwitchAsync("speakers", "扬声器",
+                    AudioDataFlow.Playback, AudioRoleSelection.WithoutCommunications);
+
+                DeviceSwitchResult first = firstTask.GetAwaiter().GetResult();
+                AssertEqual(DeviceSwitchOutcome.Partial, first.Outcome, "多媒体写入失败应报告部分成功");
+                AssertEqual(3, first.Roles.Count, "默认范围应检查三个角色");
+                Assert(first.FindRole(AudioRole.Console).Verified, "声音角色应已回读一致");
+                Assert(!first.FindRole(AudioRole.Multimedia).Verified, "多媒体失败角色不应回读一致");
+                AssertEqual(accessDenied, first.FindRole(AudioRole.Multimedia).HResult,
+                    "日志与结果应保留真实 HRESULT");
+                Assert(first.FindRole(AudioRole.Communications).Verified, "通信角色应独立继续并成功");
+                AssertEqual(1, backend.MaximumConcurrentWrites, "工作线程必须串行执行切换");
+                AssertEqual(1, backend.WaitCallsAtFirstSwitch, "有写入时应等待通知稳定再回读");
+
+                DeviceSwitchResult second = secondTask.GetAwaiter().GetResult();
+                AssertEqual(DeviceSwitchOutcome.Succeeded, second.Outcome,
+                    "限定范围只评估声音与媒体两个角色");
+                AssertEqual(2, second.Roles.Count, "不改通信设备时结果不应包含通信角色");
+                AssertEqual("headset", backend.Defaults[AudioRole.Communications],
+                    "第二次切换必须保留第一次之后的通信设备");
+                AssertEqual("speakers", backend.Defaults[AudioRole.Console], "第二次应切换声音角色");
+                AssertEqual("speakers", backend.Defaults[AudioRole.Multimedia], "第二次应切换媒体角色");
+                AssertEqual(5, backend.Writes.Count, "两次切换应共写入五个角色");
+                AssertEqual(AudioRole.Console, backend.Writes[3], "限定范围首先写声音角色");
+                AssertEqual(AudioRole.Multimedia, backend.Writes[4], "限定范围只再写媒体角色");
+
+                int waitsBeforeNoop = backend.WaitCalls;
+                DeviceSwitchResult noOp = worker.SwitchAsync("speakers", "扬声器",
+                    AudioDataFlow.Playback, AudioRoleSelection.WithoutCommunications).GetAwaiter().GetResult();
+                Assert(noOp.Succeeded, "所选角色已指向目标时应直接成功");
+                AssertEqual(5, backend.Writes.Count, "已到目标的数据不应重复写入");
+                AssertEqual(waitsBeforeNoop, backend.WaitCalls, "没有写入时无需等待回读");
+
+                List<string> lines = logger.Snapshot();
+                AssertEqual(3, CountLinesContaining(lines, "switch.begin switch="), "每次事务应有一条 begin");
+                AssertEqual(3, CountLinesContaining(lines, "switch.end switch="), "每次事务应有一条 end");
+                AssertEqual(1, CountLinesContaining(lines, "status=Partial"), "部分成功应写入最终状态");
+                AssertEqual(1, CountLinesContaining(lines, "hr=" + "0x" + accessDenied.ToString("X8")),
+                    "每个角色的失败 HRESULT 应写入日志");
+                AssertEqual(7, CountLinesContaining(lines, "switch.readback switch="),
+                    "三个角色、限定范围和无写入事务都应有回读记录");
+                Assert(logger.Errors.Count == 0, "负 HRESULT 是正常记录结果，不应被当成后台线程异常");
+            }
+            finally
+            {
+                worker.Dispose();
+            }
+
+            Assert(backend.Disposed, "后台工作线程退出时应在同一线程释放后端接口");
+        }
+
+        private static int CountLinesContaining(List<string> lines, string value)
+        {
+            int count = 0;
+            foreach (string line in lines)
+            {
+                if (line.IndexOf(value, StringComparison.Ordinal) >= 0)
+                {
+                    count++;
+                }
+            }
+
+            return count;
         }
 
         private static void TestSingleInstanceSignalling()
@@ -541,17 +791,165 @@ namespace AudioSwitch.UnitTests
         }
     }
 
+    internal sealed class CapturingLogger : ILogger
+    {
+        private readonly object _sync = new object();
+        private readonly List<string> _info = new List<string>();
+        private readonly List<string> _errors = new List<string>();
+
+        public string LogFilePath
+        {
+            get { return null; }
+        }
+
+        public List<string> Errors
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return new List<string>(_errors);
+                }
+            }
+        }
+
+        public void Info(string message)
+        {
+            lock (_sync)
+            {
+                _info.Add(message ?? string.Empty);
+            }
+        }
+
+        public void Error(string message, Exception exception = null)
+        {
+            lock (_sync)
+            {
+                _errors.Add((message ?? string.Empty) + (exception == null ? string.Empty : exception.ToString()));
+            }
+        }
+
+        public List<string> Snapshot()
+        {
+            lock (_sync)
+            {
+                return new List<string>(_info);
+            }
+        }
+    }
+
+    internal sealed class FakeSwitchBackend : IDefaultDeviceSwitchBackend
+    {
+        private readonly object _sync = new object();
+        private int _activeWrites;
+        private int _maximumConcurrentWrites;
+        private int _waitCalls;
+        private bool _disposed;
+
+        public readonly Dictionary<AudioRole, string> Defaults = new Dictionary<AudioRole, string>();
+
+        public readonly Dictionary<AudioRole, int> Failures = new Dictionary<AudioRole, int>();
+
+        public readonly List<AudioRole> Writes = new List<AudioRole>();
+
+        public int MaximumConcurrentWrites
+        {
+            get { return Interlocked.CompareExchange(ref _maximumConcurrentWrites, 0, 0); }
+        }
+
+        public int WaitCalls
+        {
+            get { return Interlocked.CompareExchange(ref _waitCalls, 0, 0); }
+        }
+
+        public int WaitCallsAtFirstSwitch { get; private set; }
+
+        public bool Disposed
+        {
+            get { return _disposed; }
+        }
+
+        public string GetDefaultEndpointId(AudioDataFlow flow, AudioRole role)
+        {
+            lock (_sync)
+            {
+                string id;
+                return Defaults.TryGetValue(role, out id) ? id : null;
+            }
+        }
+
+        public int SetDefaultEndpoint(string deviceId, AudioRole role)
+        {
+            int active = Interlocked.Increment(ref _activeWrites);
+            try
+            {
+                lock (_sync)
+                {
+                    if (active > _maximumConcurrentWrites)
+                    {
+                        _maximumConcurrentWrites = active;
+                    }
+                }
+
+                // Gives an incorrectly concurrent implementation a chance to overlap.
+                Thread.Sleep(15);
+
+                lock (_sync)
+                {
+                    Writes.Add(role);
+                    int hr;
+                    if (Failures.TryGetValue(role, out hr))
+                    {
+                        Failures.Remove(role);
+                        return hr;
+                    }
+
+                    Defaults[role] = deviceId;
+                    return 0;
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _activeWrites);
+            }
+        }
+
+        public void WaitBeforeReadback(int milliseconds)
+        {
+            int count = Interlocked.Increment(ref _waitCalls);
+            if (count == 1)
+            {
+                WaitCallsAtFirstSwitch = 1;
+            }
+        }
+
+        public void Dispose()
+        {
+            _disposed = true;
+        }
+    }
+
     internal sealed class FakeDeviceService : IAudioDeviceService
     {
         private readonly List<AudioEndpoint> _endpoints = new List<AudioEndpoint>
         {
             new AudioEndpoint { Id = "playback-a", Name = "扬声器 A", Flow = AudioDataFlow.Playback,
-                IsDefaultConsole = true },
+                IsDefaultConsole = true, IsDefaultMultimedia = true, IsDefaultCommunications = true },
             new AudioEndpoint { Id = "playback-b", Name = "耳机 B", Flow = AudioDataFlow.Playback },
             new AudioEndpoint { Id = "recording-a", Name = "麦克风 A", Flow = AudioDataFlow.Recording,
-                IsDefaultConsole = true },
+                IsDefaultConsole = true, IsDefaultMultimedia = true, IsDefaultCommunications = true },
             new AudioEndpoint { Id = "recording-b", Name = "麦克风 B", Flow = AudioDataFlow.Recording }
         };
+
+        public int SwitchCalls { get; private set; }
+
+        public string RequestedDeviceId { get; private set; }
+
+        public AudioDataFlow RequestedFlow { get; private set; }
+
+        public string RequestedDeviceName { get; private set; }
+
+        public AudioRoleSelection RequestedRoles { get; private set; }
 
         public event EventHandler DevicesChanged
         {
@@ -588,12 +986,51 @@ namespace AudioSwitch.UnitTests
             return null;
         }
 
-        public void SetDefaultDevice(string deviceId)
+        public Task<DeviceSwitchResult> SetDefaultDeviceAsync(string deviceId, AudioDataFlow flow,
+            string deviceName, AudioRoleSelection roles)
         {
+            SwitchCalls++;
+            RequestedDeviceId = deviceId;
+            RequestedFlow = flow;
+            RequestedDeviceName = deviceName;
+            RequestedRoles = roles;
+            string previous = GetDefaultEndpointId(flow);
             foreach (AudioEndpoint endpoint in _endpoints)
             {
-                endpoint.IsDefaultConsole = endpoint.Id == deviceId && endpoint.Flow == AudioDataFlow.Playback;
+                if (endpoint.Flow != flow)
+                {
+                    continue;
+                }
+
+                bool target = endpoint.Id == deviceId;
+                if ((roles & AudioRoleSelection.Console) != 0)
+                {
+                    endpoint.IsDefaultConsole = target;
+                }
+                if ((roles & AudioRoleSelection.Multimedia) != 0)
+                {
+                    endpoint.IsDefaultMultimedia = target;
+                }
+                if ((roles & AudioRoleSelection.Communications) != 0)
+                {
+                    endpoint.IsDefaultCommunications = target;
+                }
             }
+
+            List<RoleSwitchResult> results = new List<RoleSwitchResult>();
+            if ((roles & AudioRoleSelection.Console) != 0)
+            {
+                results.Add(new RoleSwitchResult(AudioRole.Console, previous, previous != deviceId, 0, 1.0, deviceId, true));
+            }
+            if ((roles & AudioRoleSelection.Multimedia) != 0)
+            {
+                results.Add(new RoleSwitchResult(AudioRole.Multimedia, previous, previous != deviceId, 0, 1.0, deviceId, true));
+            }
+            if ((roles & AudioRoleSelection.Communications) != 0)
+            {
+                results.Add(new RoleSwitchResult(AudioRole.Communications, previous, previous != deviceId, 0, 1.0, deviceId, true));
+            }
+            return Task.FromResult(new DeviceSwitchResult("test", deviceId, deviceName, flow, results, 3.0));
         }
 
         public void Dispose()

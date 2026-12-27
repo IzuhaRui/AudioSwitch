@@ -43,6 +43,8 @@ namespace AudioSwitch.Tray
         private bool _lastMuted;
         private bool _lastHasVolumeState;
         private bool _volumeDragActive;
+        private bool _audioSwitchActive;
+        private bool _trayRefreshPending;
 
         public TrayPresenter(Dispatcher dispatcher, ITrayIconHost trayHost, IAudioDeviceService audio,
             IAudioVolumeService volume, IThemeProvider theme, IAppSettings settings,
@@ -151,6 +153,11 @@ namespace AudioSwitch.Tray
 
         public void RefreshNow()
         {
+            if (_audioSwitchActive)
+            {
+                return;
+            }
+
             RefreshEndpointCache();
 
             if (_flyoutWindow != null && _flyoutWindow.IsVisible)
@@ -173,6 +180,12 @@ namespace AudioSwitch.Tray
             {
                 _dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
                 {
+                    if (_audioSwitchActive)
+                    {
+                        _trayRefreshPending = true;
+                        return;
+                    }
+
                     if (_flyoutWindow != null && _flyoutWindow.IsVisible)
                     {
                         _flyoutWindow.RefreshIfVisible();
@@ -185,15 +198,85 @@ namespace AudioSwitch.Tray
         {
             RunOnUiThread(delegate
             {
-                _refreshTimer.Stop();
-                _refreshTimer.Start();
+                if (_audioSwitchActive)
+                {
+                    return;
+                }
+
+                // Leading-edge coalescing: the first notification schedules one refresh.
+                // Later notifications during a storm must not keep postponing it forever.
+                if (!_refreshTimer.IsEnabled)
+                {
+                    _refreshTimer.Start();
+                }
             });
         }
 
         private void OnRefreshTimerTick(object sender, EventArgs e)
         {
             _refreshTimer.Stop();
+            if (_audioSwitchActive)
+            {
+                return;
+            }
+
             RefreshNow();
+        }
+
+        /// <summary>
+        /// Suspends tray-side Core Audio reads while the dedicated switch worker owns the
+        /// audio policy transaction. Notifications are remembered and reconciled once.
+        /// </summary>
+        public void BeginAudioSwitch()
+        {
+            if (!_dispatcher.CheckAccess())
+            {
+                _dispatcher.BeginInvoke(new Action(BeginAudioSwitch));
+                return;
+            }
+
+            if (_disposed || _audioSwitchActive)
+            {
+                return;
+            }
+
+            _audioSwitchActive = true;
+            _refreshTimer.Stop();
+            _volumeTimer.Stop();
+            _trayUpdateTimer.Stop();
+            _soundTimer.Stop();
+            _logger.Info("activity.pause reason=device-switch volumePoll=false trayRefresh=false");
+        }
+
+        public void EndAudioSwitch()
+        {
+            if (!_dispatcher.CheckAccess())
+            {
+                _dispatcher.BeginInvoke(new Action(EndAudioSwitch));
+                return;
+            }
+
+            if (_disposed || !_audioSwitchActive)
+            {
+                return;
+            }
+
+            _audioSwitchActive = false;
+            bool trayVisualPending = _trayRefreshPending;
+            _trayRefreshPending = false;
+            _volumeTimer.Start();
+            _logger.Info("activity.resume reason=device-switch volumePoll=true");
+
+            if (trayVisualPending)
+            {
+                _trayUpdateTimer.Stop();
+                _trayUpdateTimer.Start();
+            }
+
+            // Reconcile once after the burst of three role notifications. The single
+            // pending timer also covers notifications that arrived while reads were paused.
+            _refreshTimer.Stop();
+            _refreshTimer.Start();
         }
 
         private void OnVolumeChanged(object sender, AudioVolumeChangedEventArgs e)
@@ -201,6 +284,12 @@ namespace AudioSwitch.Tray
             // Coalesce the rapid volume events that a slider drag produces.
             RunOnUiThread(delegate
             {
+                if (_audioSwitchActive)
+                {
+                    _trayRefreshPending = true;
+                    return;
+                }
+
                 if (e != null && e.IsMuteChange && !string.IsNullOrEmpty(e.DeviceId))
                 {
                     // Track an explicit mute action (as opposed to Windows reporting
@@ -290,6 +379,12 @@ namespace AudioSwitch.Tray
         private void OnTrayUpdateTimerTick(object sender, EventArgs e)
         {
             _trayUpdateTimer.Stop();
+            if (_audioSwitchActive)
+            {
+                _trayRefreshPending = true;
+                return;
+            }
+
             RefreshTrayVisual(false);
         }
 
@@ -307,6 +402,12 @@ namespace AudioSwitch.Tray
         {
             RunOnUiThread(delegate
             {
+                if (_audioSwitchActive)
+                {
+                    _trayRefreshPending = true;
+                    return;
+                }
+
                 RefreshTrayVisual(true);
                 if (_flyoutWindow != null && _flyoutWindow.IsVisible)
                 {

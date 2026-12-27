@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 
 namespace AudioSwitch.Audio
 {
@@ -25,7 +26,11 @@ namespace AudioSwitch.Audio
         /// </summary>
         IList<string> GetKnownDeviceIds();
 
-        /// <summary>Makes the endpoint the default for console, multimedia and communications roles.</summary>
-        void SetDefaultDevice(string deviceId);
+        /// <summary>
+        /// Queues a serialized default-endpoint transaction on the dedicated audio worker.
+        /// The returned task reports each role's HRESULT, timing and readback state.
+        /// </summary>
+        Task<DeviceSwitchResult> SetDefaultDeviceAsync(string deviceId, AudioDataFlow flow,
+            string deviceName, AudioRoleSelection roles);
     }
 }
